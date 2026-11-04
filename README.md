@@ -2,7 +2,7 @@
 
 **子 agent 会话模型切换** —— 给 [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness) 子会话输入框补上「模型 + 思考强度」选择器。
 
-`@k-launcher/dsh-subagent-model-switcher` · v1.0.0 · PolyForm Noncommercial 1.0.0
+`@k-launcher/dsh-subagent-model-switcher` · v1.0.0 · MIT
 
 ## 功能
 
@@ -23,4 +23,4 @@ github:star-kz/dsh-subagent-model-switcher
 
 ## License
 
-[PolyForm Noncommercial 1.0.0](LICENSE)：个人与非商业使用免费，商用需授权。
+[MIT](LICENSE)：允许自由使用、修改和分发，包括商业用途。
