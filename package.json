@@ -1,6 +1,6 @@
 {
   "name": "@k-launcher/dsh-subagent-model-switcher",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "license": "MIT",
   "author": "star-kz",
   "repository": { "type": "git", "url": "https://github.com/star-kz/dsh-subagent-model-switcher.git" },
@@ -21,8 +21,8 @@
     }
   },
   "files": ["index.js", "client.js", "cordis.patch.yml", "README.md", "LICENSE", "icon.svg", "locale"],
-  "engines": { "node": ">=20" },
-  "scripts": { "test": "node --check index.js && node --check client.js" },
+  "engines": { "node": ">=20", "dsh": "^0.3.0-rc.2" },
+  "scripts": { "test": "node --check index.js && node --check client.js && node --test index.test.js" },
   "peerDependencies": { "@deepseek-ai/schemastery": "^3.18.5" },
   "devDependencies": { "@deepseek-ai/schemastery": "3.18.5" }
 }

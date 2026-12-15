@@ -115,7 +115,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots'],
+      inject: ['slots', 'modelDirectories', 'remote.settings', 'remote.models', 'locale'],
       apply(ctx) {
         const slots = ctx.slots ?? ctx.get('slots');
         if (!slots) return;
@@ -246,20 +246,26 @@ window.__ModuleLoader__.load({
           const state = useSyncExternalStore(subscribe, getSnapshot);
 
           const [open, setOpen] = useState(false);
+          const [catalogGroups, setCatalogGroups] = useState([]);
           const [error, setError] = useState(null);
           const [pending, setPending] = useState(false);
           // 用户覆盖：undefined=尚未读取，null=无覆盖（跟随继承），object=覆盖
           const [overrideSel, setOverrideSel] = useState(undefined);
           const rootRef = useRef(null);
 
-          // 目录就绪后拉一次模型清单
+          // Addressed children cannot call ModelDirectory.load() on DSH 0.3.
           useEffect(() => {
-            if (!directory) return;
-            try {
-              const d = ctx.get('modelDirectories')?.directoryFor?.(sessionId);
-              Promise.resolve(d?.load?.()).catch(() => {});
-            } catch { /* 忽略 */ }
-          }, [directory, sessionId]);
+            if (!open || !subagent) return;
+            let active = true;
+            ctx.get('remote.models').catalog().then((result) => {
+              if (!active) return;
+              if (result.ok) setCatalogGroups(result.value.groups);
+              else setError(result.error.message);
+            }).catch((error) => {
+              if (active) setError(String(error));
+            });
+            return () => { active = false; };
+          }, [open, subagent, sessionId]);
 
           // 覆盖读取：挂载时一次；打开菜单时刷新（跨窗口/重启后的持久化状态）
           const refreshOverrides = useCallback(() => {
@@ -298,7 +304,7 @@ window.__ModuleLoader__.load({
 
           if (!subagent) return null;   // 主会话：官方选择器在位，本插件完全隐身
 
-          const groups = state?.groups ?? [];
+          const groups = catalogGroups.length ? catalogGroups : state?.groups ?? [];
           const current = state?.current ?? null;
           // 当前选择：用户覆盖（本地/持久化）优先，其次目录投影（继承/上次使用）
           const effective = overrideSel ?? current;

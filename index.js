@@ -1,41 +1,12 @@
 /**
  * dsh-subagent-model-switcher — Host 半侧。
  *
- * 目标：让「子 agent 会话」随时可切换模型与思考强度，无论子 agent
- * 正在运行、空闲还是尚未物化（冷会话）。主会话与其他 agent 的行为完全不变。
- *
- * 设计（全部有据可查）：
- *  - 官方 `session/selectModel` 对子会话一律拒绝（session/agent-busy,
- *    "owned by subagent routing"），所以本插件走自己的通道：
- *    插件 Config 的 volatile 字段 `overrides`（settings 命名空间 =
- *    patch 条目 id `dsh-subagent-model-switcher`）。Client 通过官方
- *    `settings/mutate` Remote 写入；volatile 字段热更新、不重启插件，
- *    且持久化在 profile patch 里，重启后对冷会话同样生效。
- *  - 生效点：dsh-scope 的作用域分发「不过滤未打标签的监听器」
- *    （scopeTarget 的 carrier filter：untagged listener 全局接收），
- *    所以在根 ctx 上监听 agent 级瀑布事件即可覆盖每一个子 agent：
- *      · system-prompt/assemble —— context.agent 标识 agent；
- *        有覆盖时把 {{provider}}/{{model}} 变量指向用户选择，并为本次装配
- *        固定快照（WeakMap），与官方 installModelSelection 的
- *        assembled 耦合语义一致；
- *      · agent/request —— payload.agent 标识 agent；用装配快照替换
- *        resolved config 的 provider/model/reasoningEffort（官方同款：
- *        未指定 effort 时清掉继承 effort，回到所选模型默认；但若路由未变
- *        且未指定 effort 则原样放行，不动子 agent 的描述符继承）；
- *      · agent/pre-step —— 路由变化时向下一请求注入官方同款
- *        `[model changed: …]` user 通知（prepend，读最终 decision）。
- *  - 三个监听器都以 `origin === 'subagent'` 严格过滤；无覆盖时原样
- *    透传 next() 的结果，主会话/ACP/未覆盖的子 agent 零影响。
- *
- * 依赖说明：Config 必须是 schemastery schema（settings 体系只认它）。
- * 链接安装的插件无法向上解析 @deepseek-ai/*，因此插件目录内置
- * node_modules/@deepseek-ai/schemastery 交界（junction）指向宿主
- * 正在使用的同一份 schemastery —— realpath 相同，模块实例与
- * dsh-settings 的 instanceof/toJSON 检查兼容。junction 缺失时
- * Config 退化为 undefined，Host 半侧自动停用，Client 会显示可读错误。
+ * DSH 0.2.2+ 在 agent/pre-step 之前固定本次模型选择，并禁止 agent/request
+ * 再改 provider/model/reasoningEffort。因此本插件只在两个早于步骤准备的
+ * 边界提交选择：settings 覆盖变化时处理 live agent，agent/created 时处理
+ * 新建或恢复的 agent。AgentModel.select() 同时持久化 model/selection；
+ * 后续 system prompt、请求头和官方 model-changed 通知都读取同一份选择。
  */
-import { randomUUID } from 'node:crypto';
-
 let z;
 try {
   z = (await import('@deepseek-ai/schemastery')).default;
@@ -60,8 +31,7 @@ export const Config =
     : undefined;
 
 export const name = 'dsh-subagent-model-switcher';
-
-const NOTICE_SUMMARY_MAX = 120;
+export const inject = ['agents'];
 
 export function apply(ctx, config) {
   const readOverrides = () => {
@@ -98,99 +68,73 @@ export function apply(ctx, config) {
     }
   };
 
-  // agent -> 本次装配采用的选择快照（装配与请求必须同源，避免并发切换劈裂两个面）
-  const assembled = new WeakMap();
-
-  ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
-    const agent = context?.agent;
-    const selected = agent ? overrideFor(agent) : undefined;
-    if (!agent || !selected) return next();
-    const result = await next();
-    assembled.set(agent, selected);
-    return {
-      ...result,
-      variables: { ...result.variables, provider: selected.provider, model: selected.model },
-    };
-  });
-
-  ctx.on('agent/request', async (payload, next) => {
-    const resolved = await next();
+  const registry = () => {
     try {
-      const agent = payload?.agent;
-      if (!agent) return resolved;
-      const selected = assembled.get(agent) ?? overrideFor(agent);
-      if (!selected) return resolved;
-      // 路由未变且未指定 effort：原样放行（保留子 agent 描述符继承的 effort）
-      if (
-        selected.provider === resolved.provider &&
-        selected.model === resolved.model &&
-        selected.reasoningEffort === undefined
-      ) {
-        return resolved;
-      }
-      const { reasoningEffort: _inherited, ...rest } = resolved;
-      return {
-        ...rest,
-        provider: selected.provider,
-        model: selected.model,
-        ...(selected.reasoningEffort === undefined
-          ? {}
-          : { reasoningEffort: selected.reasoningEffort }),
-      };
+      return ctx.get('agents') ?? ctx.agents;
     } catch {
-      return resolved;
+      return undefined;
     }
+  };
+
+  const creationSelection = (agent) => {
+    const { provider, model, reasoningEffort } = agent?.options ?? {};
+    if (typeof provider === 'string' && provider && typeof model === 'string' && model) {
+      return {
+        provider,
+        model,
+        ...(typeof reasoningEffort === 'string' && reasoningEffort ? { reasoningEffort } : {}),
+      };
+    }
+    return agent?.model?.current?.();
+  };
+
+  // agent -> 第一次覆盖前的创建路由。用于“默认（跟随继承）”恢复；
+  // 不能用当前选择充当回退值，因为冷恢复时它可能已是上次覆盖。
+  const applied = new Map();
+
+  const syncAgent = (agent) => {
+    try {
+      if (agent?.session?.header?.origin !== 'subagent' || !agent?.model?.select) return;
+      const selected = overrideFor(agent);
+      if (selected) {
+        if (!applied.has(agent)) applied.set(agent, creationSelection(agent));
+        agent.model.select(selected);
+        return;
+      }
+      if (!applied.has(agent)) return;
+      const fallback = applied.get(agent);
+      if (fallback) agent.model.select(fallback);
+      applied.delete(agent);
+    } catch (error) {
+      ctx.logger?.warn?.(
+        `dsh-subagent-model-switcher: failed to apply model for agent "${agent?.id}": ${String(error)}`,
+      );
+    }
+  };
+
+  const syncAll = () => {
+    const agents = registry();
+    const candidates = new Set();
+    for (const agent of agents?.list?.() ?? []) candidates.add(agent);
+    for (const id of Object.keys(readOverrides())) {
+      const agent = agents?.get?.(id);
+      if (agent) candidates.add(agent);
+    }
+    for (const agent of applied.keys()) candidates.add(agent);
+    for (const agent of candidates) syncAgent(agent);
+  };
+
+  // create/resume 的 serial agent/created 在驱动启动前完成，故这里的选择
+  // 一定早于第一次 preStep 的 model.current() 快照。
+  ctx.on('agent/created', ({ agent }) => syncAgent(agent));
+  ctx.on('agent/disposed', ({ agent }) => applied.delete(agent));
+
+  // settings.write() 更新 live config 后由 describe() 发出该事件；select()
+  // 是同步提交，下一次 preStep 即可看到，运行中的当前请求不被改写。
+  ctx.on('settings/document-updated', (ns) => {
+    if (ns === name) syncAll();
   });
 
-  ctx.on(
-    'agent/pre-step',
-    async (payload, next) => {
-      const decision = await next();
-      try {
-        const { agent, messages, signal, step } = payload ?? {};
-        if (!agent || signal?.aborted || decision?.kind === 'reject') return decision;
-        if (!Array.isArray(decision?.messages)) return decision;
-        if (decision.messages.length === 0 && (step === 1 || (messages?.length ?? 0) > 0)) {
-          return decision;
-        }
-        const selected = assembled.get(agent);
-        const previous = agent.session.requestHeader()?.config;
-        if (!selected || !previous) return decision;
-        if (selected.provider === previous.provider && selected.model === previous.model) {
-          return decision;
-        }
-        const from =
-          previous.provider === selected.provider
-            ? previous.model
-            : `${previous.provider}/${previous.model}`;
-        const to =
-          selected.provider === previous.provider
-            ? selected.model
-            : `${selected.provider}/${selected.model}`;
-        const summary = `${from} → ${to}`;
-        const notice = {
-          role: 'user',
-          id: randomUUID(),
-          content: [
-            {
-              type: 'text',
-              text: `[model changed: assistant turns above this point were generated by ${from}; the session continues with ${to}]`,
-            },
-          ],
-          source: {
-            kind: 'model-selection',
-            form: 'notice',
-            summary:
-              summary.length <= NOTICE_SUMMARY_MAX
-                ? summary
-                : `${summary.slice(0, NOTICE_SUMMARY_MAX - 1)}…`,
-          },
-        };
-        return { ...decision, messages: [...decision.messages, notice] };
-      } catch {
-        return decision;
-      }
-    },
-    { prepend: true },
-  );
+  // 覆盖热加载时，已经存在的 live agent 也需要收敛到持久化覆盖。
+  syncAll();
 }
